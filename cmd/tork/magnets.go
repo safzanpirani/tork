@@ -9,15 +9,22 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/melqtx/tork/internal/aggregator"
 	"github.com/melqtx/tork/internal/config"
 	"github.com/melqtx/tork/internal/provider"
+	"github.com/melqtx/tork/internal/rank"
 )
+
+// magnetResolveWorkers bounds how many lazy magnet look-ups run at once.
+const magnetResolveWorkers = 8
 
 // runMagnets performs a headless search and prints magnet links to stdout so
 // the results can be piped or handed to another tool (e.g. a remote
-// qBittorrent). It never downloads anything locally.
+// qBittorrent). It never downloads anything locally. Results are ranked with
+// tork's own scorer (resolution, source, seeders, trust) so the first line is
+// the best pick.
 //
 //	tork magnets [-n N] [--json] "query"
 func runMagnets(args []string) error {
@@ -71,28 +78,62 @@ func runMagnets(args []string) error {
 		}
 	}
 
-	sort.SliceStable(all, func(i, j int) bool { return all[i].Seeders > all[j].Seeders })
+	// Rank with tork's scorer: quality (resolution/source/codec) + seeders +
+	// health + trust, with CAM/dead releases sunk. Higher is better.
+	sort.SliceStable(all, func(i, j int) bool {
+		si := rank.Score(all[i], rank.Parse(all[i].Title), cfg.Ranking)
+		sj := rank.Score(all[j], rank.Parse(all[j].Title), cfg.Ranking)
+		return si > sj
+	})
 	if len(all) > *limit {
 		all = all[:*limit]
 	}
 	if len(all) == 0 {
-		fmt.Fprintln(os.Stderr, "tork: no results")
-		return nil
+		return errors.New("no results")
 	}
 
-	for _, r := range all {
-		magnet, err := resolveMagnet(ctx, providers, r)
-		if err != nil || magnet == "" {
+	magnets := resolveMagnets(ctx, providers, all)
+
+	printed := 0
+	for i, r := range all {
+		magnet := magnets[i]
+		if magnet == "" {
 			continue
 		}
 		if *asJSON {
 			fmt.Printf("{\"title\":%q,\"provider\":%q,\"seeders\":%d,\"size\":%q,\"magnet\":%q}\n",
 				r.Title, r.Provider, r.Seeders, r.Size, magnet)
-			continue
+		} else {
+			fmt.Printf("# %s  [%s · %d seeders · %s]\n%s\n\n", r.Title, r.Provider, r.Seeders, r.Size, magnet)
 		}
-		fmt.Printf("# %s  [%s · %d seeders · %s]\n%s\n\n", r.Title, r.Provider, r.Seeders, r.Size, magnet)
+		printed++
+	}
+	if printed == 0 {
+		return errors.New("no results (magnets could not be resolved)")
 	}
 	return nil
+}
+
+// resolveMagnets resolves each result's magnet, concurrently for the lazy
+// providers that need a follow-up fetch. The returned slice is index-aligned
+// with results; unresolved entries are empty strings.
+func resolveMagnets(ctx context.Context, providers []provider.Provider, results []provider.Result) []string {
+	out := make([]string, len(results))
+	sem := make(chan struct{}, magnetResolveWorkers)
+	var wg sync.WaitGroup
+	for i, r := range results {
+		wg.Add(1)
+		go func(i int, r provider.Result) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if m, err := resolveMagnet(ctx, providers, r); err == nil {
+				out[i] = m
+			}
+		}(i, r)
+	}
+	wg.Wait()
+	return out
 }
 
 // resolveMagnet returns a result's magnet, resolving lazily via the owning
