@@ -74,6 +74,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "magnets" {
+		if err := runMagnets(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "tork:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "doctor" {
 		failed, err := runDoctor(os.Args[2:])
 		if err != nil {
